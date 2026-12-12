@@ -1,108 +1,112 @@
 
-import pandas as pd
-import numpy as np
+# ==========================================
+# STREAMLIT USER INTERFACE - FVG ENGINE
+# ==========================================
 
+import streamlit as st
 
-def detect_fvg(df, min_gap_pct=0.05):
+st.set_page_config(
+    page_title="NIFTY 200 AI Scanner V2.4",
+    page_icon="📈",
+    layout="wide"
+)
 
-    data = df.copy()
+st.title("🚀 NIFTY 200 AI Scanner V2.4")
+st.subheader("Fair Value Gap Detection Engine")
 
-    required = ["High", "Low", "Close"]
+st.info("Upload OHLC CSV data to detect Fair Value Gaps.")
 
-    for col in required:
-        if col not in data.columns:
-            raise ValueError(f"Missing column: {col}")
+min_gap = st.sidebar.number_input(
+    "Minimum FVG Gap (%)",
+    min_value=0.001,
+    max_value=5.0,
+    value=0.05,
+    step=0.01
+)
 
-    results = []
+uploaded_file = st.file_uploader(
+    "Upload Stock OHLC CSV",
+    type=["csv"]
+)
 
-    if len(data) < 3:
-        return pd.DataFrame()
+if uploaded_file is not None:
 
-    for i in range(2, len(data)):
+    try:
+        df = pd.read_csv(uploaded_file)
 
-        candle1_high = float(data["High"].iloc[i-2])
-        candle1_low = float(data["Low"].iloc[i-2])
+        date_col = next(
+            (c for c in ["Datetime", "Date", "Timestamp"]
+             if c in df.columns),
+            None
+        )
 
-        candle3_high = float(data["High"].iloc[i])
-        candle3_low = float(data["Low"].iloc[i])
+        if date_col:
+            df[date_col] = pd.to_datetime(df[date_col])
+            df = df.set_index(date_col)
 
-        close_price = float(data["Close"].iloc[i])
+        required = ["High", "Low", "Close"]
 
-        # BULLISH FVG
-        if candle3_low > candle1_high:
+        if not all(c in df.columns for c in required):
+            st.error("CSV must contain High, Low and Close columns.")
 
-            gap = candle3_low - candle1_high
-            gap_pct = (gap / close_price) * 100
+        else:
+            for col in required:
+                df[col] = pd.to_numeric(
+                    df[col], errors="coerce"
+                )
 
-            if gap_pct >= min_gap_pct:
+            df = df.dropna(subset=required).sort_index()
 
-                results.append({
-                    "Time": data.index[i],
-                    "Type": "BULLISH FVG",
-                    "Zone_Low": candle1_high,
-                    "Zone_High": candle3_low,
-                    "Gap": round(gap, 2),
-                    "Gap_Percent": round(gap_pct, 3)
-                })
+            st.success(f"Data Loaded: {len(df)} Candles")
 
-        # BEARISH FVG
-        if candle3_high < candle1_low:
+            st.subheader("📊 Price Chart")
+            st.line_chart(df["Close"])
 
-            gap = candle1_low - candle3_high
-            gap_pct = (gap / close_price) * 100
+            fvg = detect_fvg(
+                df,
+                min_gap_pct=min_gap
+            )
 
-            if gap_pct >= min_gap_pct:
+            fvg = track_fvg(df, fvg)
 
-                results.append({
-                    "Time": data.index[i],
-                    "Type": "BEARISH FVG",
-                    "Zone_Low": candle3_high,
-                    "Zone_High": candle1_low,
-                    "Gap": round(gap, 2),
-                    "Gap_Percent": round(gap_pct, 3)
-                })
+            st.subheader("🎯 FVG Detection Results")
 
-    return pd.DataFrame(results)
+            if not fvg.empty:
 
+                bullish = len(
+                    fvg[fvg["Type"] == "BULLISH FVG"]
+                )
 
-def track_fvg(df, fvg_data):
+                bearish = len(
+                    fvg[fvg["Type"] == "BEARISH FVG"]
+                )
 
-    if fvg_data.empty:
-        return fvg_data
+                c1, c2, c3 = st.columns(3)
 
-    results = fvg_data.copy()
+                c1.metric("Total FVG", len(fvg))
+                c2.metric("Bullish FVG", bullish)
+                c3.metric("Bearish FVG", bearish)
 
-    statuses = []
+                st.dataframe(
+                    fvg.sort_values(
+                        "Time", ascending=False
+                    ),
+                    use_container_width=True
+                )
 
-    for _, gap in results.iterrows():
-
-        later = df.loc[df.index > gap["Time"]]
-
-        status = "UNFILLED"
-
-        for _, candle in later.iterrows():
-
-            if gap["Type"] == "BULLISH FVG":
-
-                if candle["Low"] <= gap["Zone_Low"]:
-                    status = "FILLED"
-                    break
-
-                elif candle["Low"] <= gap["Zone_High"]:
-                    status = "PARTIALLY FILLED"
+                st.download_button(
+                    "Download FVG Results",
+                    fvg.to_csv(index=False),
+                    "fvg_results.csv",
+                    "text/csv"
+                )
 
             else:
+                st.warning("No FVG detected.")
 
-                if candle["High"] >= gap["Zone_High"]:
-                    status = "FILLED"
-                    break
+    except Exception as e:
+        st.error(f"Error: {e}")
 
-                elif candle["High"] >= gap["Zone_Low"]:
-                    status = "PARTIALLY FILLED"
-
-        statuses.append(status)
-
-    results["Status"] = statuses
-
-    return results
-
+else:
+    st.warning("Please upload an OHLC CSV file to start.")
+    
