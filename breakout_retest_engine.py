@@ -2,7 +2,6 @@
 import pandas as pd
 import numpy as np
 
-
 # ==========================================
 # NIFTY 200 AI SCANNER V2.5
 # BREAKOUT + RETEST ENGINE
@@ -17,13 +16,59 @@ RETEST_TOLERANCE = 0.0025
 MIN_REL_VOLUME = 1.5
 
 
-def prepare_indicators(df):
+def resample_ohlcv(df, timeframe="3min"):
+    """Convert completed 1-minute candles to 3m or 5m."""
 
     data = df.copy()
 
-    data.columns = [
-        str(c).title() for c in data.columns
-    ]
+    required = ["Open", "High", "Low", "Close", "Volume"]
+
+    if not all(col in data.columns for col in required):
+        raise ValueError("Missing OHLCV columns")
+
+    if not isinstance(data.index, pd.DatetimeIndex):
+        raise ValueError("DatetimeIndex required")
+
+    result = data[required].resample(
+        timeframe,
+        label="right",
+        closed="right"
+    ).agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum"
+    })
+
+    return result.dropna()
+
+
+def calculate_rsi(series, period=14):
+
+    delta = series.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1 / period,
+        adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / period,
+        adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+
+    return 100 - (100 / (1 + rs))
+
+
+def prepare_indicators(df):
+
+    data = df.copy()
 
     required = ["Open", "High", "Low", "Close", "Volume"]
 
@@ -31,15 +76,6 @@ def prepare_indicators(df):
         if col not in data.columns:
             raise ValueError(f"Missing column: {col}")
 
-    data = data[required].copy()
-
-    data = data.apply(pd.to_numeric, errors="coerce")
-    data = data.dropna()
-
-    if len(data) < LOOKBACK + 5:
-        return pd.DataFrame()
-
-    # EMA
     data["EMA9"] = data["Close"].ewm(
         span=9, adjust=False
     ).mean()
@@ -48,257 +84,226 @@ def prepare_indicators(df):
         span=21, adjust=False
     ).mean()
 
-    # RSI
-    delta = data["Close"].diff()
+    data["RSI"] = calculate_rsi(data["Close"])
 
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1/14, adjust=False
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1/14, adjust=False
-    ).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-
-    data["RSI"] = 100 - (100 / (1 + rs))
-    data["RSI"] = data["RSI"].fillna(50)
-
-    # VWAP - Intraday session-wise
     typical_price = (
-        data["High"] +
-        data["Low"] +
-        data["Close"]
+        data["High"] + data["Low"] + data["Close"]
     ) / 3
-
-    session = pd.Series(
-        data.index.date, index=data.index
-    )
 
     pv = typical_price * data["Volume"]
 
+    if isinstance(data.index, pd.DatetimeIndex):
+        session = pd.Series(
+            data.index.date, index=data.index
+        )
+
+        cumulative_pv = pv.groupby(session).cumsum()
+        cumulative_volume = data["Volume"].groupby(
+            session
+        ).cumsum()
+    else:
+        cumulative_pv = pv.cumsum()
+        cumulative_volume = data["Volume"].cumsum()
+
     data["VWAP"] = (
-        pv.groupby(session).cumsum() /
-        data["Volume"].groupby(session).cumsum()
-        .replace(0, np.nan)
+        cumulative_pv /
+        cumulative_volume.replace(0, np.nan)
     )
 
-    # Relative Volume
-    avg_volume = data["Volume"].shift(1).rolling(
+    data["Volume_Avg"] = data["Volume"].rolling(
         20
     ).mean()
 
-    data["REL_VOLUME"] = (
-        data["Volume"] / avg_volume.replace(0, np.nan)
+    data["Rel_Volume"] = (
+        data["Volume"] /
+        data["Volume_Avg"].replace(0, np.nan)
     )
 
-    # ATR
-    previous_close = data["Close"].shift(1)
-
-    tr = pd.concat([
-        data["High"] - data["Low"],
-        (data["High"] - previous_close).abs(),
-        (data["Low"] - previous_close).abs()
-    ], axis=1).max(axis=1)
-
-    data["ATR"] = tr.ewm(
-        alpha=1/14, adjust=False
-    ).mean()
-
-    # Previous resistance and support
-    data["RESISTANCE"] = (
-        data["High"].shift(1)
-        .rolling(LOOKBACK).max()
+    data["Previous_High"] = (
+        data["High"].rolling(LOOKBACK).max().shift(1)
     )
 
-    data["SUPPORT"] = (
-        data["Low"].shift(1)
-        .rolling(LOOKBACK).min()
+    data["Previous_Low"] = (
+        data["Low"].rolling(LOOKBACK).min().shift(1)
     )
 
-    return data.dropna()
+    return data
 
 
 def analyze_breakout_retest(df, timeframe="5m"):
 
-    data = prepare_indicators(df)
+    empty = {
+        "signal": "WAIT",
+        "timeframe": timeframe,
+        "reason": "Insufficient data",
+        "entry": None,
+        "stop_loss": None,
+        "target1": None,
+        "target2": None,
+        "rr": None
+    }
 
-    if data.empty:
-        return {
-            "signal": "INSUFFICIENT DATA",
-            "timeframe": timeframe
-        }
+    if df is None or len(df) < LOOKBACK + 25:
+        return empty
 
-    last = data.iloc[-1]
+    data = prepare_indicators(df).dropna()
 
-    resistance = last["RESISTANCE"]
-    support = last["SUPPORT"]
+    if len(data) < LOOKBACK + 5:
+        return empty
 
-    # Current candle breakout
-    bullish_breakout = (
-        last["Close"] >
-        resistance * (1 + BREAKOUT_BUFFER)
-        and last["REL_VOLUME"] >= MIN_REL_VOLUME
-    )
+    current = data.iloc[-1]
 
-    bearish_breakout = (
-        last["Close"] <
-        support * (1 - BREAKOUT_BUFFER)
-        and last["REL_VOLUME"] >= MIN_REL_VOLUME
-    )
+    breakout_found = False
+    direction = None
+    breakout_level = None
+    breakout_volume = 0
 
-    # Latest candle must be a closed candle.
-    # Caller must remove any currently forming candle.
-
-    if bullish_breakout:
-        return {
-            "signal": "WAIT RETEST",
-            "direction": "BULLISH",
-            "timeframe": timeframe,
-            "level": round(resistance, 2),
-            "price": round(last["Close"], 2),
-            "reason": "Bullish breakout detected"
-        }
-
-    if bearish_breakout:
-        return {
-            "signal": "WAIT RETEST",
-            "direction": "BEARISH",
-            "timeframe": timeframe,
-            "level": round(support, 2),
-            "price": round(last["Close"], 2),
-            "reason": "Bearish breakdown detected"
-        }
-
-    # Search for previous breakout
     start = max(
         LOOKBACK,
         len(data) - RETEST_WINDOW - 1
     )
 
-    for i in range(len(data) - 2, start - 1, -1):
+    # Find recent confirmed breakout
+    for i in range(start, len(data) - 1):
 
-        breakout = data.iloc[i]
-        retest = last
+        candle = data.iloc[i]
 
-        level_up = breakout["RESISTANCE"]
-        level_down = breakout["SUPPORT"]
-
-        if pd.isna(level_up) or pd.isna(level_down):
-            continue
-
-        # Previous bullish breakout
         if (
-            breakout["Close"] >
-            level_up * (1 + BREAKOUT_BUFFER)
-            and breakout["REL_VOLUME"] >= MIN_REL_VOLUME
+            candle["Close"] >
+            candle["Previous_High"] *
+            (1 + BREAKOUT_BUFFER)
         ):
+            breakout_found = True
+            direction = "BULLISH"
+            breakout_level = candle["Previous_High"]
+            breakout_volume = candle["Rel_Volume"]
 
-            touched = (
-                retest["Low"] <=
-                level_up * (1 + RETEST_TOLERANCE)
-            )
-
-            confirmed = (
-                touched
-                and retest["Close"] > level_up
-                and retest["Close"] > retest["Open"]
-                and retest["EMA9"] > retest["EMA21"]
-                and retest["Close"] > retest["VWAP"]
-                and 50 <= retest["RSI"] <= 75
-            )
-
-            if confirmed:
-
-                entry = retest["Close"]
-                sl = min(
-                    retest["Low"],
-                    level_up
-                ) - 0.2 * retest["ATR"]
-
-                risk = entry - sl
-
-                if risk <= 0:
-                    continue
-
-                target = entry + (2 * risk)
-
-                return {
-                    "signal": "BUY",
-                    "direction": "BULLISH",
-                    "timeframe": timeframe,
-                    "entry": round(entry, 2),
-                    "stop_loss": round(sl, 2),
-                    "target": round(target, 2),
-                    "risk_reward": "1:2",
-                    "level": round(level_up, 2),
-                    "rsi": round(retest["RSI"], 2),
-                    "rel_volume": round(
-                        breakout["REL_VOLUME"], 2
-                    ),
-                    "reason": "Breakout + Successful Retest"
-                }
-
-        # Previous bearish breakdown
-        if (
-            breakout["Close"] <
-            level_down * (1 - BREAKOUT_BUFFER)
-            and breakout["REL_VOLUME"] >= MIN_REL_VOLUME
+        elif (
+            candle["Close"] <
+            candle["Previous_Low"] *
+            (1 - BREAKOUT_BUFFER)
         ):
+            breakout_found = True
+            direction = "BEARISH"
+            breakout_level = candle["Previous_Low"]
+            breakout_volume = candle["Rel_Volume"]
 
-            touched = (
-                retest["High"] >=
-                level_down * (1 - RETEST_TOLERANCE)
-            )
+    if not breakout_found:
+        return {
+            **empty,
+            "reason": "No recent breakout"
+        }
 
-            confirmed = (
-                touched
-                and retest["Close"] < level_down
-                and retest["Close"] < retest["Open"]
-                and retest["EMA9"] < retest["EMA21"]
-                and retest["Close"] < retest["VWAP"]
-                and 25 <= retest["RSI"] <= 50
-            )
+    if breakout_volume < MIN_REL_VOLUME:
+        return {
+            **empty,
+            "reason": "Breakout volume insufficient",
+            "breakout_level": breakout_level
+        }
 
-            if confirmed:
+    # Retest zone
+    tolerance = RETEST_TOLERANCE
 
-                entry = retest["Close"]
-                sl = max(
-                    retest["High"],
-                    level_down
-                ) + 0.2 * retest["ATR"]
+    if direction == "BULLISH":
 
-                risk = sl - entry
+        touched = (
+            current["Low"] <= breakout_level * (1 + tolerance)
+            and current["High"] >= breakout_level * (1 - tolerance)
+        )
 
-                if risk <= 0:
-                    continue
+        confirmed = (
+            touched
+            and current["Close"] > breakout_level
+            and current["Close"] > current["Open"]
+            and current["EMA9"] > current["EMA21"]
+            and current["Close"] > current["VWAP"]
+            and 50 <= current["RSI"] <= 78
+        )
 
-                target = entry - (2 * risk)
+    else:
 
-                return {
-                    "signal": "SELL",
-                    "direction": "BEARISH",
-                    "timeframe": timeframe,
-                    "entry": round(entry, 2),
-                    "stop_loss": round(sl, 2),
-                    "target": round(target, 2),
-                    "risk_reward": "1:2",
-                    "level": round(level_down, 2),
-                    "rsi": round(retest["RSI"], 2),
-                    "rel_volume": round(
-                        breakout["REL_VOLUME"], 2
-                    ),
-                    "reason": "Breakdown + Successful Retest"
-                }
+        touched = (
+            current["High"] >= breakout_level * (1 - tolerance)
+            and current["Low"] <= breakout_level * (1 + tolerance)
+        )
+
+        confirmed = (
+            touched
+            and current["Close"] < breakout_level
+            and current["Close"] < current["Open"]
+            and current["EMA9"] < current["EMA21"]
+            and current["Close"] < current["VWAP"]
+            and 22 <= current["RSI"] <= 50
+        )
+
+    if not touched:
+        return {
+            **empty,
+            "reason": "WAIT RETEST",
+            "direction": direction,
+            "breakout_level": round(breakout_level, 2)
+        }
+
+    if not confirmed:
+        return {
+            **empty,
+            "reason": "Retest found - confirmation pending",
+            "direction": direction,
+            "breakout_level": round(breakout_level, 2)
+        }
+
+    # Entry and risk management
+    entry = float(current["Close"])
+
+    recent = data.tail(3)
+
+    if direction == "BULLISH":
+
+        sl = min(
+            float(recent["Low"].min()),
+            float(breakout_level)
+        )
+
+        risk = entry - sl
+
+        if risk <= 0:
+            return {**empty, "reason": "Invalid BUY risk"}
+
+        target1 = entry + (risk * 2)
+        target2 = entry + (risk * 3)
+
+        signal = "BUY"
+
+    else:
+
+        sl = max(
+            float(recent["High"].max()),
+            float(breakout_level)
+        )
+
+        risk = sl - entry
+
+        if risk <= 0:
+            return {**empty, "reason": "Invalid SELL risk"}
+
+        target1 = entry - (risk * 2)
+        target2 = entry - (risk * 3)
+
+        signal = "SELL"
 
     return {
-        "signal": "WAIT",
-        "direction": "NONE",
+        "signal": signal,
+        "direction": direction,
         "timeframe": timeframe,
-        "price": round(last["Close"], 2),
-        "reason": "No confirmed breakout retest"
-      }
-  
+        "reason": "Breakout + Retest Confirmed",
+        "breakout_level": round(float(breakout_level), 2),
+        "entry": round(entry, 2),
+        "stop_loss": round(sl, 2),
+        "target1": round(target1, 2),
+        "target2": round(target2, 2),
+        "rr": "1:2 / 1:3",
+        "rsi": round(float(current["RSI"]), 2),
+        "vwap": round(float(current["VWAP"]), 2),
+        "rel_volume": round(float(breakout_volume), 2)
+    }
+    
