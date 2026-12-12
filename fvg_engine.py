@@ -105,4 +105,4 @@ def track_fvg(df, fvg_data):
     results["Status"] = statuses
 
     return results
-  
+
